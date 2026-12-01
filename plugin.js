@@ -1,4 +1,4 @@
-// Kino plugin: MissAV — v1.6.1 (request-signing + optional external HLS proxy)
+// Kino plugin: MissAV — v1.6.2 (request-signing + optional external HLS proxy)
 // apiVersion 6. Prefer signing:"request" (Kino local proxy injects Referer/Cookie on every
 // playlist/segment — works on phone and TV without Cloudflare Workers). Optional Worker
 // remains for advanced setups; CF Workers IPs are often blocked by surrit.
@@ -158,6 +158,18 @@ function finalizeStream(stream, pageUrl) {
   };
   if (headers.Cookie || headers.cookie) {
     signHeaders.Cookie = headers.Cookie || headers.cookie;
+  }
+
+  const urlStr = String(stream.url || "");
+  const looksHls = /\.m3u8(\?|$)/i.test(urlStr) || /mpegurl/i.test(String(stream.mime || ""));
+  if (!looksHls) {
+    log("finalizeStream: no es HLS, se omite signing", urlStr.slice(0, 80));
+    return {
+      url: stream.url,
+      mime: stream.mime || "video/mp4",
+      headers: signHeaders,
+      label: stream.label || "Video",
+    };
   }
 
   const out = {
@@ -860,7 +872,8 @@ async function resolveViaBrowser(pageUrls) {
       const opts = {
         timeoutMs: 24000,
         autoplay: true,
-        match: "\\.m3u8|surrit\\.com|sixyik\\.com|nineyu\\.com|/playlist",
+        // Only HLS playlists — surrit.com alone matches cover-n.jpg and breaks signing
+        match: "\\.m3u8|/playlist\\.m3u8",
         headers: {
           "Accept-Language": "en-US,en;q=0.9",
         },
@@ -869,31 +882,53 @@ async function resolveViaBrowser(pageUrls) {
       const useAll = kino.browser.captureAll === true;
       if (useAll) {
         opts.captureAll = true;
-        opts.alsoMatch = ["\\.key", "surrit\\.com", "sixyik\\.com", "nineyu\\.com"];
+        opts.alsoMatch = ["\\.m3u8", "\\.key"];
         opts.returnCookiesOnTimeout = true;
       }
 
       const page = await kino.browser.capture(pageUrl, opts);
 
+      function isHlsUrl(u) {
+        const s = String(u || "");
+        if (!s) return false;
+        // Reject images / posters that live on the same CDN
+        if (/\.(jpg|jpeg|png|webp|gif|html?)(\?|$)/i.test(s)) return false;
+        if (/\/cover[-_]|\/thumb|\/poster|\/preview/i.test(s)) return false;
+        return /\.m3u8(\?|$)/i.test(s) || /\/playlist\.m3u8/i.test(s);
+      }
+
       // Collect media from page.media and, if captureAll, from page.requests
-      let media = (page.media || []).slice();
+      let media = (page.media || []).filter(function (m) {
+        return m && isHlsUrl(m.url);
+      });
       if (useAll && page.requests && page.requests.length) {
         for (const req of page.requests) {
           if (!req || !req.url) continue;
-          if (!/\.m3u8|surrit|sixyik|nineyu|playlist/i.test(req.url)) continue;
+          if (!isHlsUrl(req.url)) continue;
           if (media.some((m) => m.url === req.url)) continue;
           media.push({
             url: req.url,
-            mime: /\.m3u8/i.test(req.url)
-              ? "application/x-mpegURL"
-              : "video/mp4",
+            mime: "application/x-mpegURL",
+            headers: req.headers || {},
+          });
+        }
+      }
+
+      // Also scan page.requests even without captureAll — TV often only gets the poster in media
+      if ((!media.length) && page.requests && page.requests.length) {
+        for (const req of page.requests) {
+          if (!req || !req.url || !isHlsUrl(req.url)) continue;
+          if (media.some((m) => m.url === req.url)) continue;
+          media.push({
+            url: req.url,
+            mime: "application/x-mpegURL",
             headers: req.headers || {},
           });
         }
       }
 
       if (!media.length) {
-        log("browser: sin media en", pageUrl);
+        log("browser: sin HLS (solo poster/imagen o vacío) en", pageUrl);
         continue;
       }
 
@@ -956,6 +991,10 @@ async function resolveViaBrowser(pageUrls) {
 
       const isHls =
         /\.m3u8/i.test(primary.url) || /mpegurl/i.test(primary.mime || "");
+      if (!isHls) {
+        log("browser: primary no es m3u8, fallback fetch", primary.url.slice(0, 80));
+        continue;
+      }
       log("browser OK", primary.url.slice(0, 90));
       return finalizeStream({
         url: primary.url,
