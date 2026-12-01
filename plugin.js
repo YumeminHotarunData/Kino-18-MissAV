@@ -1,4 +1,4 @@
-// Kino plugin: MissAV — v1.6.3 (request-signing + optional external HLS proxy)
+// Kino plugin: MissAV — v1.6.4 (request-signing + optional external HLS proxy)
 // apiVersion 6. Prefer signing:"request" (Kino local proxy injects Referer/Cookie on every
 // playlist/segment — works on phone and TV without Cloudflare Workers). Optional Worker
 // remains for advanced setups; CF Workers IPs are often blocked by surrit.
@@ -27,6 +27,12 @@ function preferredQuality() {
   const q = String(kino.config.get("quality") || "hls").toLowerCase();
   if (q === "720" || q === "480" || q === "360") return q;
   return "hls";
+}
+
+/** Opt-in signed_proxy. Default OFF — surrit CF often 403s Kino's proxy stack. */
+function useSigning() {
+  const v = kino.config.get("useSigning");
+  return v === true || v === "true" || v === 1 || v === "1";
 }
 
 /** Optional Cloudflare Worker base, e.g. https://missav-hls.tu-cuenta.workers.dev */
@@ -123,7 +129,6 @@ function externalProxyStream(stream, pageUrl) {
 function finalizeStream(stream, pageUrl) {
   if (!stream || !stream.url) return stream;
 
-  // Optional external Worker only when hlsProxy is set. Leave empty for signing.
   const worker = hlsProxyBase();
   if (worker) {
     const proxied = externalProxyStream(stream, pageUrl);
@@ -131,27 +136,20 @@ function finalizeStream(stream, pageUrl) {
   }
 
   const headers = Object.assign({}, stream.headers || streamHeaders(pageUrl));
-  // Ensure desktop UA — mobile/TV default UAs often get 403 on surrit
   if (!headers["User-Agent"] && !headers["user-agent"]) {
     headers["User-Agent"] =
       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
   }
-  // CloudStream-style: Referer = mirror origin + "/" (not missav cookies on surrit)
+
   const pageRef = pageUrl || headers.Referer || headers.referer || baseUrl() + "/";
   let refForCdn = baseUrl() + "/";
   try {
     refForCdn = new URL(pageRef).origin + "/";
   } catch (_) {}
   headers.Referer = refForCdn;
-  try {
-    headers.Origin = new URL(refForCdn).origin;
-  } catch (_) {
-    headers.Origin = baseUrl();
-  }
   if (!headers.Accept) headers.Accept = "*/*";
+  if (!headers["Accept-Language"]) headers["Accept-Language"] = "en-US,en;q=0.9";
 
-  // CDN hosts (surrit/sixyik/…) must NOT receive missav.live cookies — browsers
-  // would not send them cross-site; sending them often yields 403/502 on TV.
   const streamHost = (function () {
     try {
       return new URL(stream.url).hostname.toLowerCase();
@@ -159,34 +157,31 @@ function finalizeStream(stream, pageUrl) {
       return "";
     }
   })();
-  const isCdn =
-    /(^|\.)(surrit|sixyik|nineyu|fourhoi)\.com$/i.test(streamHost);
+  const isCdn = /(^|\.)(surrit|sixyik|nineyu|fourhoi)\.com$/i.test(streamHost);
   if (isCdn) {
-    delete headers.Cookie;
-    delete headers.cookie;
+    delete headers.Origin;
+    delete headers.origin;
   }
 
-  // Compact context for sign() — keep under a few KB
-  const signHeaders = {
+  const playHeaders = {
     "User-Agent": headers["User-Agent"] || headers["user-agent"],
     Referer: headers.Referer || refForCdn,
-    Origin: headers.Origin || baseUrl(),
     Accept: headers.Accept || "*/*",
     "Accept-Language": headers["Accept-Language"] || "en-US,en;q=0.9",
   };
-  // Only attach Cookie when the stream host is NOT the video CDN
-  if (!isCdn && (headers.Cookie || headers.cookie)) {
-    signHeaders.Cookie = headers.Cookie || headers.cookie;
+  if (headers.Cookie || headers.cookie) {
+    playHeaders.Cookie = headers.Cookie || headers.cookie;
   }
 
   const urlStr = String(stream.url || "");
-  const looksHls = /\.m3u8(\?|$)/i.test(urlStr) || /mpegurl/i.test(String(stream.mime || ""));
+  const looksHls =
+    /\.m3u8(\?|$)/i.test(urlStr) || /mpegurl/i.test(String(stream.mime || ""));
   if (!looksHls) {
-    log("finalizeStream: no es HLS, se omite signing", urlStr.slice(0, 80));
+    log("finalizeStream: no es HLS", urlStr.slice(0, 80));
     return {
       url: stream.url,
       mime: stream.mime || "video/mp4",
-      headers: signHeaders,
+      headers: playHeaders,
       label: stream.label || "Video",
     };
   }
@@ -194,16 +189,24 @@ function finalizeStream(stream, pageUrl) {
   const out = {
     url: stream.url,
     mime: stream.mime || "application/x-mpegURL",
-    headers: signHeaders,
-    signing: "request",
-    signContext: JSON.stringify(signHeaders),
+    headers: playHeaders,
     label: stream.label || "HLS",
   };
+
+  // signing OPT-IN (default off). signed_proxy non-browser TLS → CF 403 → Kino 502.
+  if (useSigning()) {
+    out.signing = "request";
+    out.signContext = JSON.stringify(playHeaders);
+  }
 
   if (Array.isArray(stream.alternatives) && stream.alternatives.length) {
     out.alternatives = stream.alternatives.map(function (a) {
       if (!a || !a.url) return a;
-      const ah = Object.assign({}, a.headers || signHeaders);
+      const ah = Object.assign({}, playHeaders, a.headers || {});
+      if (isCdn) {
+        delete ah.Origin;
+        delete ah.origin;
+      }
       return {
         url: a.url,
         label: a.label,
@@ -214,12 +217,14 @@ function finalizeStream(stream, pageUrl) {
   }
 
   log(
-    "signed stream",
+    out.signing ? "signed stream" : "direct stream",
     String(out.url).slice(0, 80),
     "device=",
     typeof kino.device !== "undefined" ? kino.device : "?",
     "cookie?",
-    !!signHeaders.Cookie
+    !!playHeaders.Cookie,
+    "signing?",
+    !!out.signing
   );
   return out;
 }
@@ -898,10 +903,11 @@ async function resolveViaBrowser(pageUrls) {
         },
       };
 
-      const useAll = kino.browser.captureAll === true;
+      const onTv = typeof kino.device !== "undefined" && kino.device === "tv";
+      const useAll = kino.browser.captureAll === true || onTv;
       if (useAll) {
         opts.captureAll = true;
-        opts.alsoMatch = ["\\.m3u8", "\\.key"];
+        opts.alsoMatch = ["\.m3u8", "\.key", "surrit", "sixyik", "nineyu"];
         opts.returnCookiesOnTimeout = true;
       }
 
@@ -1015,6 +1021,29 @@ async function resolveViaBrowser(pageUrls) {
         continue;
       }
       log("browser OK", primary.url.slice(0, 90));
+      try {
+        const probe = await kino.fetch(primary.url, {
+          headers: {
+            "User-Agent":
+              headers["User-Agent"] ||
+              headers["user-agent"] ||
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            Referer: headers.Referer || baseUrl() + "/",
+            Accept: "*/*",
+          },
+          timeoutMs: 12000,
+        });
+        log(
+          "probe m3u8 status",
+          probe.status,
+          "ok?",
+          probe.ok,
+          "len",
+          (probe.text() || "").length
+        );
+      } catch (pe) {
+        log("probe m3u8 error", pe && pe.message ? pe.message : pe);
+      }
       return finalizeStream({
         url: primary.url,
         mime: primary.mime || (isHls ? "application/x-mpegURL" : "video/mp4"),

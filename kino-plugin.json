@@ -1,10 +1,10 @@
 {
   "id": "missav",
   "name": "MissAV",
-  "version": "1.6.3",
+  "version": "1.6.4",
   "apiVersion": 6,
   "entry": "plugin.js",
-  "description": "JAV de MissAV (+18). HLS firmado; Referer sin cookies cruzadas (fix 403 TV).",
+  "description": "JAV de MissAV (+18). Headers estilo CloudStream; firma opcional (CF bloquea proxy).",
   "author": "Hotaru Yume",
   "creator": "hotaruyume",
   "homepage": "https://github.com/YumeminHotarunData/Kino-18-MissAV",
@@ -118,10 +118,17 @@
       ]
     },
     {
+      "key": "useSigning",
+      "label": "Firma por petición",
+      "type": "toggle",
+      "default": false,
+      "hint": "OFF recomendado. ON suele dar 403/502 en surrit (CF)."
+    },
+    {
       "key": "hlsProxy",
       "label": "Proxy HLS externo",
       "type": "text",
-      "hint": "Vacío = firma local (recomendado). URL del worker opcional."
+      "hint": "Vacío = directo. VPS con TLS de navegador, no CF Workers."
     }
   ],
   "browser": true
