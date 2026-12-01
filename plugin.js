@@ -1,4 +1,4 @@
-// Kino plugin: MissAV — v1.6.2 (request-signing + optional external HLS proxy)
+// Kino plugin: MissAV — v1.6.3 (request-signing + optional external HLS proxy)
 // apiVersion 6. Prefer signing:"request" (Kino local proxy injects Referer/Cookie on every
 // playlist/segment — works on phone and TV without Cloudflare Workers). Optional Worker
 // remains for advanced setups; CF Workers IPs are often blocked by surrit.
@@ -136,27 +136,46 @@ function finalizeStream(stream, pageUrl) {
     headers["User-Agent"] =
       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
   }
-  if (!headers.Referer && !headers.referer) {
-    headers.Referer = pageUrl || baseUrl() + "/";
-  }
-  if (!headers.Origin && !headers.origin) {
-    try {
-      headers.Origin = new URL(headers.Referer || baseUrl()).origin;
-    } catch (_) {
-      headers.Origin = baseUrl();
-    }
+  // CloudStream-style: Referer = mirror origin + "/" (not missav cookies on surrit)
+  const pageRef = pageUrl || headers.Referer || headers.referer || baseUrl() + "/";
+  let refForCdn = baseUrl() + "/";
+  try {
+    refForCdn = new URL(pageRef).origin + "/";
+  } catch (_) {}
+  headers.Referer = refForCdn;
+  try {
+    headers.Origin = new URL(refForCdn).origin;
+  } catch (_) {
+    headers.Origin = baseUrl();
   }
   if (!headers.Accept) headers.Accept = "*/*";
+
+  // CDN hosts (surrit/sixyik/…) must NOT receive missav.live cookies — browsers
+  // would not send them cross-site; sending them often yields 403/502 on TV.
+  const streamHost = (function () {
+    try {
+      return new URL(stream.url).hostname.toLowerCase();
+    } catch (_) {
+      return "";
+    }
+  })();
+  const isCdn =
+    /(^|\.)(surrit|sixyik|nineyu|fourhoi)\.com$/i.test(streamHost);
+  if (isCdn) {
+    delete headers.Cookie;
+    delete headers.cookie;
+  }
 
   // Compact context for sign() — keep under a few KB
   const signHeaders = {
     "User-Agent": headers["User-Agent"] || headers["user-agent"],
-    Referer: headers.Referer || headers.referer,
-    Origin: headers.Origin || headers.origin,
+    Referer: headers.Referer || refForCdn,
+    Origin: headers.Origin || baseUrl(),
     Accept: headers.Accept || "*/*",
     "Accept-Language": headers["Accept-Language"] || "en-US,en;q=0.9",
   };
-  if (headers.Cookie || headers.cookie) {
+  // Only attach Cookie when the stream host is NOT the video CDN
+  if (!isCdn && (headers.Cookie || headers.cookie)) {
     signHeaders.Cookie = headers.Cookie || headers.cookie;
   }
 
@@ -1059,23 +1078,60 @@ function buildStreamHeaders(mediaItem, page, pageUrl) {
   h["User-Agent"] = ua;
   delete h["user-agent"];
 
-  // Cookies: media headers may already include Cookie; also merge page.cookies
-  let cookie = h.Cookie || h.cookie || "";
-  if (page && page.cookies && typeof page.cookies === "object") {
-    const parts = [];
-    for (const name of Object.keys(page.cookies)) {
-      const val = page.cookies[name];
-      if (val == null || val === "") continue;
-      parts.push(name + "=" + val);
+  // Cookies: only keep them when the media URL is on the same site as the page.
+  // Cross-site CDN (c.surrit.com) must not get missav.live cookies (CloudStream
+  // only sets Referer — sending page cookies causes 403/502 on Android TV).
+  let mediaHost = "";
+  try {
+    mediaHost = new URL((mediaItem && mediaItem.url) || "").hostname.toLowerCase();
+  } catch (_) {}
+  const pageHost = (function () {
+    try {
+      return new URL(pageUrl || (page && page.finalUrl) || baseUrl()).hostname.toLowerCase();
+    } catch (_) {
+      return "";
     }
-    if (parts.length) {
-      const extra = parts.join("; ");
-      cookie = cookie ? cookie + "; " + extra : extra;
+  })();
+  const sameSite =
+    mediaHost &&
+    pageHost &&
+    (mediaHost === pageHost ||
+      mediaHost.endsWith("." + pageHost) ||
+      pageHost.endsWith("." + mediaHost));
+  const isVideoCdn = /(^|\.)(surrit|sixyik|nineyu|fourhoi)\.com$/i.test(mediaHost);
+
+  if (sameSite && !isVideoCdn) {
+    let cookie = h.Cookie || h.cookie || "";
+    if (page && page.cookies && typeof page.cookies === "object") {
+      const parts = [];
+      for (const name of Object.keys(page.cookies)) {
+        const val = page.cookies[name];
+        if (val == null || val === "") continue;
+        parts.push(name + "=" + val);
+      }
+      if (parts.length) {
+        const extra = parts.join("; ");
+        cookie = cookie ? cookie + "; " + extra : extra;
+      }
     }
-  }
-  if (cookie) {
-    h.Cookie = cookie;
+    if (cookie) {
+      h.Cookie = cookie;
+      delete h.cookie;
+    }
+  } else {
+    delete h.Cookie;
     delete h.cookie;
+  }
+
+  // Force CloudStream-style Referer for CDN streams
+  if (isVideoCdn) {
+    try {
+      h.Referer = new URL(pageUrl || baseUrl()).origin + "/";
+      h.Origin = new URL(h.Referer).origin;
+    } catch (_) {
+      h.Referer = baseUrl() + "/";
+      h.Origin = baseUrl();
+    }
   }
 
   if (!h.Accept) h.Accept = "*/*";

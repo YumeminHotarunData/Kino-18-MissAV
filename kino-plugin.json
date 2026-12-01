@@ -1,10 +1,10 @@
 {
   "id": "missav",
   "name": "MissAV",
-  "version": "1.6.2",
+  "version": "1.6.3",
   "apiVersion": 6,
   "entry": "plugin.js",
-  "description": "JAV de MissAV (+18). Firma HLS para TV/teléfono. Solo acepta .m3u8 (no posters).",
+  "description": "JAV de MissAV (+18). HLS firmado; Referer sin cookies cruzadas (fix 403 TV).",
   "author": "Hotaru Yume",
   "creator": "hotaruyume",
   "homepage": "https://github.com/YumeminHotarunData/Kino-18-MissAV",
