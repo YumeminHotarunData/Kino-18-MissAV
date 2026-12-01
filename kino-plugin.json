@@ -1,10 +1,10 @@
 {
   "id": "missav",
   "name": "MissAV",
-  "version": "1.5.2",
+  "version": "1.6.0",
   "apiVersion": 6,
   "entry": "plugin.js",
-  "description": "JAV de MissAV. Solo +18. En Android TV usa Proxy HLS (Worker) con cookies para evitar 403 de surrit.",
+  "description": "JAV de MissAV. Solo +18. Firma cada petición HLS (Referer/Cookie) para TV y teléfono. Proxy Worker externo opcional (suele fallar: surrit bloquea IPs de Cloudflare).",
   "author": "Hotaru Yume",
   "creator": "hotaruyume",
   "homepage": "https://github.com/protaxiogenao-oss/kino-plugin-missaavicco-main",
@@ -119,9 +119,9 @@
     },
     {
       "key": "hlsProxy",
-      "label": "Proxy HLS (Android TV)",
+      "label": "Proxy HLS externo (opcional)",
       "type": "url",
-      "hint": "https://missav-hls.xxx.workers.dev (vacío = directo)"
+      "hint": "Déjalo vacío (recomendado). Solo si tienes un proxy que no sea CF Workers bloqueado."
     }
   ],
   "browser": true

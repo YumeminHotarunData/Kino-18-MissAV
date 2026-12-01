@@ -1,5 +1,7 @@
-// Kino plugin: MissAV — v1.5.2 (proxy + Cookie ck= for surrit CF)
-// apiVersion 6. Mirrors configurable. Optional Cloudflare Worker proxy (CineJoy-style).
+// Kino plugin: MissAV — v1.6.0 (request-signing + optional external HLS proxy)
+// apiVersion 6. Prefer signing:"request" (Kino local proxy injects Referer/Cookie on every
+// playlist/segment — works on phone and TV without Cloudflare Workers). Optional Worker
+// remains for advanced setups; CF Workers IPs are often blocked by surrit.
 
 function log(...args) {
   try {
@@ -48,14 +50,12 @@ function extractCookie(headers) {
 }
 
 /**
- * Wrap CDN HLS through the worker. Passes ref/orig and Cookie (ck=) so surrit
- * accepts the request. ExoPlayer on Android TV often drops Cookie headers;
- * embedding them in the proxy URL fixes that.
+ * Optional external Worker wrap. Prefer finalizeStream (signing) instead:
+ * Cloudflare Worker egress IPs are frequently blocked by surrit/sixyik.
  */
 function maybeProxyUrl(directUrl, pageUrl, cookie) {
   const worker = hlsProxyBase();
   if (!worker || !directUrl) return directUrl;
-  // Already proxied?
   if (String(directUrl).indexOf(worker) === 0) return directUrl;
   const low = String(directUrl).toLowerCase();
   const isCdn =
@@ -72,7 +72,6 @@ function maybeProxyUrl(directUrl, pageUrl, cookie) {
   u.searchParams.set("ref", ref);
   u.searchParams.set("orig", orig);
   if (cookie) {
-    // encodeURIComponent keeps it safe in the query string
     try {
       u.searchParams.set("ck", cookie);
     } catch (_) {}
@@ -80,33 +79,25 @@ function maybeProxyUrl(directUrl, pageUrl, cookie) {
   return u.toString();
 }
 
-function proxyStream(stream, pageUrl) {
+function externalProxyStream(stream, pageUrl) {
   if (!stream || !stream.url) return stream;
   const worker = hlsProxyBase();
-  if (!worker) {
-    log("proxy OFF (hlsProxy vacío — configura el Worker en Ajustes)");
-    return stream;
-  }
+  if (!worker) return null;
   const cookie = extractCookie(stream.headers);
   const page = pageUrl || (stream.headers && stream.headers.Referer) || baseUrl() + "/";
   const proxied = maybeProxyUrl(stream.url, page, cookie);
-  if (proxied === stream.url) {
-    log("proxy: URL no es CDN, se deja directa", String(stream.url).slice(0, 80));
-    return stream;
-  }
-  log("proxy ON", proxied.slice(0, 100), "cookie?", !!cookie);
+  if (proxied === stream.url) return null;
+  log("external proxy ON", proxied.slice(0, 100), "cookie?", !!cookie);
   const out = {
     url: proxied,
     mime: stream.mime || "application/x-mpegURL",
     label: stream.label ? stream.label + " · proxy" : "HLS proxy",
-  };
-  // Player talks to our Worker only; Worker sends Cookie/Referer upstream.
-  // Keep a minimal UA; do not send the original Cookie to the worker host.
-  out.headers = {
-    "User-Agent":
-      (stream.headers && (stream.headers["User-Agent"] || stream.headers["user-agent"])) ||
-      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-    Accept: "*/*",
+    headers: {
+      "User-Agent":
+        (stream.headers && (stream.headers["User-Agent"] || stream.headers["user-agent"])) ||
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      Accept: "*/*",
+    },
   };
   if (Array.isArray(stream.alternatives) && stream.alternatives.length) {
     out.alternatives = stream.alternatives.map(function (a) {
@@ -121,6 +112,112 @@ function proxyStream(stream, pageUrl) {
     });
   }
   return out;
+}
+
+/**
+ * Default path: request-signed stream.
+ * Kino's local proxy calls sign() before every playlist/segment and injects
+ * Referer / Origin / Cookie / UA — fixes Android TV ExoPlayer dropping headers
+ * without needing an external Worker (which surrit often blocks).
+ */
+function finalizeStream(stream, pageUrl) {
+  if (!stream || !stream.url) return stream;
+
+  // Optional external Worker only when hlsProxy is set. Leave empty for signing.
+  const worker = hlsProxyBase();
+  if (worker) {
+    const proxied = externalProxyStream(stream, pageUrl);
+    if (proxied) return proxied;
+  }
+
+  const headers = Object.assign({}, stream.headers || streamHeaders(pageUrl));
+  // Ensure desktop UA — mobile/TV default UAs often get 403 on surrit
+  if (!headers["User-Agent"] && !headers["user-agent"]) {
+    headers["User-Agent"] =
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+  }
+  if (!headers.Referer && !headers.referer) {
+    headers.Referer = pageUrl || baseUrl() + "/";
+  }
+  if (!headers.Origin && !headers.origin) {
+    try {
+      headers.Origin = new URL(headers.Referer || baseUrl()).origin;
+    } catch (_) {
+      headers.Origin = baseUrl();
+    }
+  }
+  if (!headers.Accept) headers.Accept = "*/*";
+
+  // Compact context for sign() — keep under a few KB
+  const signHeaders = {
+    "User-Agent": headers["User-Agent"] || headers["user-agent"],
+    Referer: headers.Referer || headers.referer,
+    Origin: headers.Origin || headers.origin,
+    Accept: headers.Accept || "*/*",
+    "Accept-Language": headers["Accept-Language"] || "en-US,en;q=0.9",
+  };
+  if (headers.Cookie || headers.cookie) {
+    signHeaders.Cookie = headers.Cookie || headers.cookie;
+  }
+
+  const out = {
+    url: stream.url,
+    mime: stream.mime || "application/x-mpegURL",
+    headers: signHeaders,
+    signing: "request",
+    signContext: JSON.stringify(signHeaders),
+    label: stream.label || "HLS",
+  };
+
+  if (Array.isArray(stream.alternatives) && stream.alternatives.length) {
+    out.alternatives = stream.alternatives.map(function (a) {
+      if (!a || !a.url) return a;
+      const ah = Object.assign({}, a.headers || signHeaders);
+      return {
+        url: a.url,
+        label: a.label,
+        mime: a.mime || "application/x-mpegURL",
+        headers: ah,
+      };
+    });
+  }
+
+  log(
+    "signed stream",
+    String(out.url).slice(0, 80),
+    "device=",
+    typeof kino.device !== "undefined" ? kino.device : "?",
+    "cookie?",
+    !!signHeaders.Cookie
+  );
+  return out;
+}
+
+/** Called by Kino before every playlist/segment of a signing:"request" stream. */
+export async function sign({ url, kind, ref, context }) {
+  await Promise.resolve();
+  let headers = {};
+  try {
+    if (context) headers = JSON.parse(context);
+  } catch (e) {
+    log("sign: bad context", e && e.message);
+  }
+  if (!headers || typeof headers !== "object") headers = {};
+  // Always re-assert critical headers even if context was partial
+  if (!headers["User-Agent"]) {
+    headers["User-Agent"] =
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+  }
+  if (!headers.Referer) headers.Referer = baseUrl() + "/";
+  if (!headers.Origin) {
+    try {
+      headers.Origin = new URL(headers.Referer).origin;
+    } catch (_) {
+      headers.Origin = baseUrl();
+    }
+  }
+  if (!headers.Accept) headers.Accept = "*/*";
+  return { headers };
 }
 
 function cleanText(s) {
@@ -714,7 +811,7 @@ export async function resolve(ref) {
     addAlt(qualityVariant(playlist, q), q + "p");
   }
 
-  return proxyStream({
+  return finalizeStream({
     url: streamUrl,
     mime: "application/x-mpegURL",
     headers,
@@ -726,7 +823,7 @@ export async function resolve(ref) {
 /**
  * Open the MissAV watch page in the hidden WebView and capture the real
  * HLS request (URL + headers/cookies). Best effort on Android TV.
- * If surrit still returns 403, configure the hlsProxy setting (Cloudflare Worker).
+ * Prefer signing:"request" (finalizeStream). External Worker is optional and often blocked.
  */
 async function resolveViaBrowser(pageUrls) {
   if (!kino.browser || typeof kino.browser.capture !== "function") {
@@ -838,7 +935,7 @@ async function resolveViaBrowser(pageUrls) {
       const isHls =
         /\.m3u8/i.test(primary.url) || /mpegurl/i.test(primary.mime || "");
       log("browser OK", primary.url.slice(0, 90));
-      return proxyStream({
+      return finalizeStream({
         url: primary.url,
         mime: primary.mime || (isHls ? "application/x-mpegURL" : "video/mp4"),
         headers,
