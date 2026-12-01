@@ -1,13 +1,13 @@
 {
   "id": "missav",
   "name": "MissAV",
-  "version": "1.6.0",
+  "version": "1.6.1",
   "apiVersion": 6,
   "entry": "plugin.js",
-  "description": "JAV de MissAV. Solo +18. Firma cada petición HLS (Referer/Cookie) para TV y teléfono. Proxy Worker externo opcional (suele fallar: surrit bloquea IPs de Cloudflare).",
+  "description": "JAV de MissAV (+18). Firma HLS (Referer/Cookie) para TV y teléfono. Proxy externo opcional.",
   "author": "Hotaru Yume",
   "creator": "hotaruyume",
-  "homepage": "https://github.com/protaxiogenao-oss/kino-plugin-missaavicco-main",
+  "homepage": "https://github.com/YumeminHotarunData/Kino-18-MissAV",
   "icon": "icon.png",
   "hosts": [
     "missav.ai",
@@ -119,9 +119,9 @@
     },
     {
       "key": "hlsProxy",
-      "label": "Proxy HLS externo (opcional)",
-      "type": "url",
-      "hint": "Déjalo vacío (recomendado). Solo si tienes un proxy que no sea CF Workers bloqueado."
+      "label": "Proxy HLS externo",
+      "type": "text",
+      "hint": "Vacío = firma local (recomendado). URL del worker opcional."
     }
   ],
   "browser": true

@@ -1,4 +1,4 @@
-// Kino plugin: MissAV — v1.6.0 (request-signing + optional external HLS proxy)
+// Kino plugin: MissAV — v1.6.1 (request-signing + optional external HLS proxy)
 // apiVersion 6. Prefer signing:"request" (Kino local proxy injects Referer/Cookie on every
 // playlist/segment — works on phone and TV without Cloudflare Workers). Optional Worker
 // remains for advanced setups; CF Workers IPs are often blocked by surrit.
@@ -479,42 +479,63 @@ function getAndUnpack(html) {
 }
 
 function extractStreamInfo(html) {
-  // CloudStream MissAV: getAndUnpack then /uuid/ in unpacked text
+  // Aligned with CloudStream MissAV (ByAyzen / Cs-GizliKeyif):
+  // getAndUnpack → match ((sub.)?surrit.com)/(uuid)/ → host c.surrit.com if bare
   const unpacked = getAndUnpack(html);
   let uuid = null;
-  let host = "surrit.com";
+  let host = "c.surrit.com";
 
-  // CS pattern: first UUID path segment after unpack
-  const csId = /\/([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})\//i.exec(
-    unpacked
-  );
-  if (csId) {
-    uuid = csId[1].toLowerCase();
+  // CS primary: host + uuid in one match
+  const csFull =
+    /((?:[a-z0-9-]+\.)*(?:surrit|sixyik|nineyu|fourhoi)\.com)\/([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})\//i.exec(
+      unpacked
+    ) ||
+    /((?:[a-z0-9-]+\.)*(?:surrit|sixyik|nineyu|fourhoi)\.com)\/([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})\//i.exec(
+      String(html || "")
+    );
+  if (csFull) {
+    host = csFull[1].toLowerCase();
+    uuid = csFull[2].toLowerCase();
+    // CloudStream: bare surrit.com → c.surrit.com
+    if (host === "surrit.com") host = "c.surrit.com";
   }
 
-  // Strategy 1: eval(function(p,a,c,k,e,d){...}'...'.split('|')
-  const evalMatch =
-    /eval\(function\(p,a,c,k,e,d\)[\s\S]*?'([^']+)'\.split\('\|'\)/i.exec(html);
-  if (evalMatch) {
-    const parts = evalMatch[1].split("|");
-    const hosts = ["surrit", "sixyik", "nineyu", "fourhoi"];
-    let hasHost = false;
-    for (const p of parts) {
-      const low = p.toLowerCase();
-      if (hosts.includes(low)) {
-        host = low + ".com";
-        hasHost = true;
-        break;
+  // UUID alone from unpacked path
+  if (!uuid) {
+    const csId = /\/([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})\//i.exec(
+      unpacked
+    );
+    if (csId) uuid = csId[1].toLowerCase();
+  }
+
+  // Packed split('|') dictionary (Dean Edwards style)
+  if (!uuid) {
+    const evalMatch =
+      /eval\(function\(p,a,c,k,e,d\)[\s\S]*?'([^']+)'\.split\('\|'\)/i.exec(
+        String(html || "")
+      );
+    if (evalMatch) {
+      const parts = evalMatch[1].split("|");
+      const hostNames = ["surrit", "sixyik", "nineyu", "fourhoi"];
+      for (const p of parts) {
+        const low = p.toLowerCase();
+        if (hostNames.includes(low)) {
+          host = low === "surrit" ? "c.surrit.com" : low + ".com";
+          break;
+        }
       }
-    }
-    if (hasHost) {
+      // Also pick subdomain tokens like "c" before surrit
+      for (let i = 0; i < parts.length - 1; i++) {
+        if (/^surrit$/i.test(parts[i + 1]) && /^[a-z0-9-]+$/i.test(parts[i]) && parts[i].length <= 8) {
+          host = parts[i].toLowerCase() + ".surrit.com";
+          break;
+        }
+      }
       const uuidParts = [];
       for (const p of parts) {
         if (/^[0-9a-f]{8,12}$/i.test(p)) uuidParts.push(p.toLowerCase());
       }
-      // Prefer classic 8-4-4-4-12 reconstruction from first 5 hex tokens
       if (uuidParts.length >= 5) {
-        // Try forward order first
         const cand =
           uuidParts[0] +
           "-" +
@@ -525,56 +546,59 @@ function extractStreamInfo(html) {
           uuidParts[3] +
           "-" +
           uuidParts[4];
-        if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(cand)) {
+        if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(cand)) {
           uuid = cand;
         }
       }
-      // Alternate: reversed 5 segments (classic packer order)
       if (!uuid && uuidParts.length >= 5) {
         const r = uuidParts.slice(0, 5).reverse();
-        const cand = r.join("-");
-        if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(cand)) {
+        const cand = r[0] + "-" + r[1] + "-" + r[2] + "-" + r[3] + "-" + r[4];
+        if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(cand)) {
           uuid = cand;
         }
       }
     }
   }
 
-  // Strategy 2: m3u8|hex|...|com|surrit|https|video
+  // m3u8|hex|...|com|surrit|https|video style
   if (!uuid) {
     const packed = /m3u8\|([a-f0-9|]+)\|com\|(surrit|sixyik|nineyu|fourhoi)\|https\|video/i.exec(
-      html
+      String(html || "")
     );
     if (packed) {
-      host = packed[2].toLowerCase() + ".com";
-      const segs = packed[1].split("|").filter((p) => /^[a-f0-9]+$/i.test(p));
-      if (segs.length >= 5) {
-        const r = segs.slice(0, 5).reverse();
+      const hex = packed[1].split("|").filter(Boolean);
+      if (hex.length >= 5) {
+        const r = hex.slice(0, 5).reverse();
         uuid = r.join("-");
       }
+      const h = packed[2].toLowerCase();
+      host = h === "surrit" ? "c.surrit.com" : h + ".com";
     }
   }
 
-  // Strategy 3: direct CDN URL in page
+  // Plain URL in page
   if (!uuid) {
     const direct =
       /(?:surrit|sixyik|nineyu|fourhoi)\.com\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i.exec(
-        html
+        String(html || "")
       );
     if (direct) {
       uuid = direct[1].toLowerCase();
-      const hm = /(surrit|sixyik|nineyu|fourhoi)\.com/i.exec(direct[0]);
-      if (hm) host = hm[1].toLowerCase() + ".com";
+      const hm = /((?:[a-z0-9-]+\.)*(?:surrit|sixyik|nineyu|fourhoi)\.com)/i.exec(direct[0]);
+      if (hm) {
+        host = hm[1].toLowerCase();
+        if (host === "surrit.com") host = "c.surrit.com";
+      }
     }
   }
 
-  // Strategy 4: any UUID near video keywords
+  // Last resort: any UUID in page, skip tracking noise
   if (!uuid) {
     const re = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
-    let m;
     const blacklist = /snaptrckr|user_uuid|popunder|banner|monitoring|crypto|randomUUID|generateUUID|google|facebook/i;
-    while ((m = re.exec(html)) !== null) {
-      const ctx = html.slice(Math.max(0, m.index - 100), m.index + 100);
+    let m;
+    while ((m = re.exec(String(html || ""))) !== null) {
+      const ctx = String(html || "").slice(Math.max(0, m.index - 40), m.index + 80);
       if (blacklist.test(ctx)) continue;
       uuid = m[0].toLowerCase();
       break;
@@ -582,11 +606,9 @@ function extractStreamInfo(html) {
   }
 
   if (!uuid) return null;
-  return {
-    uuid,
-    host,
-    playlist: "https://" + host + "/" + uuid + "/playlist.m3u8",
-  };
+
+  const playlist = "https://" + host + "/" + uuid + "/playlist.m3u8";
+  return { uuid, host, playlist };
 }
 
 function qualityVariant(playlistUrl, quality) {
@@ -802,7 +824,7 @@ export async function resolve(ref) {
   };
 
   if (streamUrl !== playlist) addAlt(playlist, "HLS auto");
-  for (const h of ["surrit.com", "sixyik.com", "nineyu.com"]) {
+  for (const h of ["c.surrit.com", "surrit.com", "sixyik.com", "nineyu.com"]) {
     if (h === info.host) continue;
     addAlt("https://" + h + "/" + info.uuid + "/playlist.m3u8", h.split(".")[0]);
   }
@@ -919,7 +941,7 @@ async function resolveViaBrowser(pageUrls) {
         );
       if (uuidM) {
         const uuid = uuidM[1];
-        for (const host of ["surrit.com", "sixyik.com", "nineyu.com"]) {
+        for (const host of ["c.surrit.com", "surrit.com", "sixyik.com", "nineyu.com"]) {
           const u = "https://" + host + "/" + uuid + "/playlist.m3u8";
           if (seen.has(u)) continue;
           seen.add(u);
